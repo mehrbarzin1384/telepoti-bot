@@ -129,20 +129,29 @@ class YouTubeAudioService:
             self._inflight.pop(key, None)
 
     def _extract_stream_sync(self, query: str) -> dict[str, Any]:
-        # Prefer AAC/M4A so iOS/macOS Telegram WebViews play natively, falling back to bestaudio.
-        ydl_opts = {
-            **self._base_ytdlp_opts(),
-            "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
-            "default_search": "ytsearch1",
-            "skip_download": True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(f"ytsearch1:{query}", download=False)
-            entries = result.get("entries") if isinstance(result, dict) else None
-            info = entries[0] if entries else result
-            if not info or not info.get("url"):
-                raise RuntimeError(f"No playable audio stream found for: {query}")
-            return info
+        # Prefer AAC/M4A so iOS/macOS Telegram WebViews play natively, falling back to any playable format.
+        base_opts = self._base_ytdlp_opts()
+        for fmt in (
+            "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[acodec!=none]/best",
+            "best",
+        ):
+            ydl_opts = {
+                **base_opts,
+                "format": fmt,
+                "default_search": "ytsearch1",
+                "skip_download": True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    result = ydl.extract_info(f"ytsearch1:{query}", download=False)
+                    entries = result.get("entries") if isinstance(result, dict) else None
+                    info = entries[0] if entries else result
+                    if info and info.get("url"):
+                        return info
+            except yt_dlp.utils.DownloadError as exc:
+                if fmt == "best" or "Requested format is not available" not in str(exc):
+                    raise
+        raise RuntimeError(f"No playable audio stream found for: {query}")
 
     async def search_tracks(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         """Search YouTube via yt-dlp flat extraction and return normalized track objects."""
@@ -257,23 +266,30 @@ class YouTubeAudioService:
         return mp3_path, thumb_path, duration_sec, work_dir
 
     def _download_mp3_sync(self, query: str, output_template: str, bitrate: str) -> int:
-        ydl_opts = {
-            **self._base_ytdlp_opts(),
-            "format": "bestaudio/best",
-            "outtmpl": output_template,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": bitrate,
-                }
-            ],
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(f"ytsearch1:{query}", download=True)
-            entries = result.get("entries") if isinstance(result, dict) else None
-            info = entries[0] if entries else result
-            return int((info or {}).get("duration") or 0)
+        base_opts = self._base_ytdlp_opts()
+        for fmt in ("bestaudio/best[acodec!=none]/best", "best"):
+            ydl_opts = {
+                **base_opts,
+                "format": fmt,
+                "outtmpl": output_template,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": bitrate,
+                    }
+                ],
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    result = ydl.extract_info(f"ytsearch1:{query}", download=True)
+                    entries = result.get("entries") if isinstance(result, dict) else None
+                    info = entries[0] if entries else result
+                    return int((info or {}).get("duration") or 0)
+            except yt_dlp.utils.DownloadError as exc:
+                if fmt == "best" or "Requested format is not available" not in str(exc):
+                    raise
+        return 0
 
     async def _fetch_cover(self, cover_url: str) -> tuple[bytes | None, str]:
         try:
