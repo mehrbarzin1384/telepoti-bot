@@ -56,6 +56,8 @@ class YouTubeAudioService:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "js_runtimes": {"node": {}},
+            "remote_components": {"ejs:github"},
         }
         if self._cookie_file_path and self._cookie_file_path.exists():
             opts["cookiefile"] = str(self._cookie_file_path)
