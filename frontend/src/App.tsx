@@ -317,7 +317,7 @@ export function App() {
 
       try {
         const query = `${track.artist} - ${track.title}`;
-        const stream = await getStreamInfo(tg, query);
+        const stream = await getStreamInfo(tg, query, track.duration_ms);
         setAudioSrc(resolveProxyAudioUrl(stream.proxy_url));
         setIsPlaying(true);
       } catch (err) {

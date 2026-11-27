@@ -24,6 +24,7 @@ class DownloadRequest(BaseModel):
     album: str = Field(default="", max_length=300)
     cover_url: str = Field(default="", max_length=1000)
     spotify_url: str = Field(default="", max_length=1000)
+    duration_ms: int = Field(default=0, ge=0)
     telegram_user_id: int
 
 
@@ -46,19 +47,26 @@ def _get_spotify_public(request: Request) -> SpotifyPublicClient:
 @router.get("/stream")
 async def stream_track(
     query: str = Query(..., min_length=1, max_length=300),
+    duration_ms: int = Query(default=0, ge=0),
     youtube: YouTubeAudioService = Depends(_get_youtube),
 ) -> dict:
-    """Resolve and cache a full-length YouTube audio stream URL for the given track query."""
+    """Resolve and cache a full-length audio stream URL for the given track query."""
     try:
-        cached_stream, from_cache = await youtube.get_stream(query)
+        cached_stream, from_cache = await youtube.get_stream(
+            query, expected_duration_ms=duration_ms
+        )
     except Exception as exc:
         logger.exception("Failed to resolve audio stream for query=%s", query)
         raise HTTPException(status_code=502, detail=f"Could not resolve audio stream: {exc}") from exc
 
+    proxy_query = f"/api/stream/proxy?query={quote(query)}"
+    if duration_ms > 0:
+        proxy_query += f"&duration_ms={duration_ms}"
+
     return {
         "query": query,
         "stream_url": cached_stream.stream_url,
-        "proxy_url": f"/api/stream/proxy?query={quote(query)}",
+        "proxy_url": proxy_query,
         "title": cached_stream.title,
         "duration": cached_stream.duration,
         "ext": cached_stream.ext,
@@ -69,15 +77,16 @@ async def stream_track(
 @router.get("/stream/proxy")
 async def proxy_audio_stream(
     query: str = Query(..., min_length=1, max_length=300),
+    duration_ms: int = Query(default=0, ge=0),
     range_header: str | None = Header(default=None, alias="Range"),
     youtube: YouTubeAudioService = Depends(_get_youtube),
 ) -> StreamingResponse:
     """
-    Proxy the cached YouTube audio stream with HTTP Range support so mobile WebViews
-    and seeking work reliably without IP-lock or CORS errors.
+    Proxy the cached audio stream with HTTP Range support (or ffmpeg HLS transcode)
+    so mobile WebViews play reliably without IP-lock or CORS errors.
     """
     try:
-        cached_stream, _ = await youtube.get_stream(query)
+        cached_stream, _ = await youtube.get_stream(query, expected_duration_ms=duration_ms)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Stream unavailable: {exc}") from exc
 
@@ -176,6 +185,7 @@ async def _process_download_job(
             artist=payload.artist,
             album=payload.album,
             cover_url=cover_url,
+            expected_duration_ms=payload.duration_ms,
         )
         await db.update_download_job(job_id, "sending")
         await bot_service.send_audio_to_user(

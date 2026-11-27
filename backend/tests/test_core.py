@@ -113,6 +113,21 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_candidate_ranking_rejects_30s_preview_and_prefers_matching_duration(self) -> None:
+        candidates = [
+            {"id": "1", "title": "Can't Let Go", "uploader": "Kingdom Come", "duration": 390.0},
+            {"id": "2", "title": "Can't Let Go (Remastered)", "uploader": "Kingdom Come", "duration": 30.0},
+            {"id": "3", "title": "Can't Let Go (Director's Cut)", "uploader": "Kingdom Come", "duration": 159.0},
+        ]
+        ranked = YouTubeAudioService._rank_candidates(
+            candidates,
+            "Kingdom Come - Can't Let Go - Director's Cut",
+            expected_duration_ms=159000,
+        )
+        ids = [c["id"] for c in ranked]
+        self.assertNotIn("2", ids)
+        self.assertEqual(ids[0], "3")
+
     def test_fastapi_endpoints_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_file = Path(tmp) / "smoke.db"

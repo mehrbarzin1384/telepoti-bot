@@ -185,8 +185,16 @@ export function removeFavorite(tg: TelegramContext, trackId: string): Promise<{ 
   );
 }
 
-export function getStreamInfo(tg: TelegramContext, query: string): Promise<StreamInfo> {
-  return apiFetch<StreamInfo>("/api/stream", tg, {}, { query });
+export function getStreamInfo(
+  tg: TelegramContext,
+  query: string,
+  durationMs = 0,
+): Promise<StreamInfo> {
+  const params: Record<string, string | number> = { query };
+  if (durationMs > 0) {
+    params.duration_ms = durationMs;
+  }
+  return apiFetch<StreamInfo>("/api/stream", tg, {}, params);
 }
 
 export function resolveProxyAudioUrl(proxyPath: string): string {
@@ -208,6 +216,7 @@ export function queueDownload(
       album: track.album,
       cover_url: track.cover_url,
       spotify_url: track.spotify_url,
+      duration_ms: track.duration_ms,
       telegram_user_id: tg.userId || 0,
     }),
   });

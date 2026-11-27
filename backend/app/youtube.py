@@ -71,8 +71,74 @@ class YouTubeAudioService:
         await self._http.aclose()
 
     @staticmethod
-    def _normalize_key(query: str) -> str:
-        return re.sub(r"\s+", " ", query.strip().lower())
+    def _normalize_key(query: str, expected_duration_ms: int = 0) -> str:
+        base = re.sub(r"\s+", " ", query.strip().lower())
+        if expected_duration_ms > 0:
+            return f"{base}::{expected_duration_ms // 1000}"
+        return base
+
+    @staticmethod
+    def _tokenize(text: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+    @classmethod
+    def _score_candidate(
+        cls, entry: dict[str, Any], query: str, expected_duration_sec: float
+    ) -> float | None:
+        """
+        Score a search result candidate by title/artist match and duration closeness.
+        Returns None for obvious 30s SoundCloud Go+ previews when a full track is expected.
+        """
+        dur = float(entry.get("duration") or 0)
+        if expected_duration_sec > 50 and 0 < dur <= 35:
+            return None
+        if expected_duration_sec <= 0 and 28.0 <= dur <= 32.0:
+            # Penalize likely 30s previews even when expected duration is unknown.
+            return -100.0
+
+        title_text = str(entry.get("title") or "")
+        uploader_text = str(entry.get("uploader") or entry.get("channel") or "")
+        candidate_tokens = cls._tokenize(f"{title_text} {uploader_text}")
+        query_tokens = cls._tokenize(query)
+
+        overlap = len(query_tokens & candidate_tokens)
+        coverage = overlap / max(len(query_tokens), 1)
+        score = coverage * 60.0
+
+        # Penalize common unwanted variants unless requested in the query.
+        query_lower = query.lower()
+        cand_lower = title_text.lower()
+        for bad_word in ("slowed", "reverb", "nightcore", "karaoke", "instrumental", "sped up", "8d", "remix"):
+            if bad_word in cand_lower and bad_word not in query_lower:
+                score -= 35.0
+
+        if expected_duration_sec > 0 and dur > 0:
+            diff = abs(dur - expected_duration_sec)
+            if diff <= 8:
+                score += 50.0
+            elif diff <= 20:
+                score += 25.0
+            elif diff <= 40:
+                score += 5.0
+            else:
+                score -= min(50.0, diff * 0.4)
+
+        return score
+
+    @classmethod
+    def _rank_candidates(
+        cls, entries: list[dict[str, Any]], query: str, expected_duration_ms: int
+    ) -> list[dict[str, Any]]:
+        expected_sec = expected_duration_ms / 1000.0 if expected_duration_ms > 0 else 0.0
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for entry in entries:
+            if not entry or not (entry.get("url") or entry.get("webpage_url") or entry.get("id")):
+                continue
+            s = cls._score_candidate(entry, query, expected_sec)
+            if s is not None:
+                scored.append((s, entry))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [pair[1] for pair in scored]
 
     @staticmethod
     def _sanitize_filename(value: str) -> str:
@@ -92,9 +158,11 @@ class YouTubeAudioService:
             pass
         return default_expiry
 
-    async def get_stream(self, query: str) -> tuple[CachedStream, bool]:
+    async def get_stream(
+        self, query: str, expected_duration_ms: int = 0
+    ) -> tuple[CachedStream, bool]:
         """Return (CachedStream, from_cache) for a track query."""
-        key = self._normalize_key(query)
+        key = self._normalize_key(query, expected_duration_ms)
         now = time.time()
 
         cached = self._cache.get(key)
@@ -110,7 +178,9 @@ class YouTubeAudioService:
         self._inflight[key] = future
 
         try:
-            info = await asyncio.to_thread(self._extract_stream_sync, query)
+            info = await asyncio.to_thread(
+                self._extract_stream_sync, query, expected_duration_ms
+            )
             stream_url = info["url"]
             entry = CachedStream(
                 query=query,
@@ -132,30 +202,66 @@ class YouTubeAudioService:
         finally:
             self._inflight.pop(key, None)
 
-    def _extract_stream_sync(self, query: str) -> dict[str, Any]:
-        # Try YouTube first, then automatically fall back to SoundCloud (scsearch1) if YouTube blocks the IP.
+    def _search_candidates_sync(
+        self, prefix: str, query: str, count: int, use_cookies: bool
+    ) -> list[dict[str, Any]]:
+        opts: dict[str, Any] = {
+            **self._base_ytdlp_opts(),
+            "extract_flat": True,
+            "skip_download": True,
+        }
+        if not use_cookies:
+            opts.pop("cookiefile", None)
+            opts.pop("extractor_args", None)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            res = ydl.extract_info(f"{prefix}:{query}", download=False)
+            return list((res or {}).get("entries") or [])
+
+    @staticmethod
+    def _candidate_target_url(entry: dict[str, Any], prefix: str) -> str:
+        url = entry.get("webpage_url") or entry.get("url") or ""
+        if url and str(url).startswith("http"):
+            return str(url)
+        if prefix.startswith("yt") and entry.get("id"):
+            return f"https://www.youtube.com/watch?v={entry['id']}"
+        return str(url)
+
+    def _extract_stream_sync(self, query: str, expected_duration_ms: int = 0) -> dict[str, Any]:
+        # Try YouTube (ranked top-5) first, then SoundCloud (ranked top-8, rejecting 30s Go+ previews).
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
-        for prefix, fmt in (
-            ("ytsearch1", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best"),
-            ("ytsearch1", "best"),
-            ("scsearch1", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"),
-        ):
-            ydl_opts = {
-                **base_opts,
-                "format": fmt,
-                "skip_download": True,
-            }
-            if prefix == "scsearch1":
-                ydl_opts.pop("cookiefile", None)
-                ydl_opts.pop("extractor_args", None)
+        plans = (
+            ("ytsearch5", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best", True),
+            ("scsearch8", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", False),
+        )
+        for prefix, fmt, is_yt in plans:
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    result = ydl.extract_info(f"{prefix}:{query}", download=False)
-                    entries = result.get("entries") if isinstance(result, dict) else None
-                    info = entries[0] if entries else result
-                    if info and info.get("url"):
-                        return info
+                raw_entries = self._search_candidates_sync(prefix, query, 8, use_cookies=is_yt)
+                ranked = self._rank_candidates(raw_entries, query, expected_duration_ms)
+                for cand in ranked[:3]:
+                    target_url = self._candidate_target_url(cand, prefix)
+                    if not target_url:
+                        continue
+                    ydl_opts = {
+                        **base_opts,
+                        "format": fmt,
+                        "skip_download": True,
+                    }
+                    if not is_yt:
+                        ydl_opts.pop("cookiefile", None)
+                        ydl_opts.pop("extractor_args", None)
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(target_url, download=False)
+                            dur = float((info or {}).get("duration") or 0)
+                            if expected_duration_ms > 50000 and 0 < dur <= 35:
+                                continue
+                            if info and info.get("url"):
+                                return info
+                    except Exception as exc:
+                        last_error = exc
+                        if is_yt and "Sign in to confirm" in str(exc):
+                            break
             except Exception as exc:
                 last_error = exc
         raise RuntimeError(f"No playable audio stream found for: {query} ({last_error})")
@@ -220,10 +326,11 @@ class YouTubeAudioService:
         artist: str,
         album: str,
         cover_url: str,
+        expected_duration_ms: int = 0,
     ) -> tuple[Path, Path | None, int, Path]:
         """
-        Download audio from YouTube, convert to MP3 via ffmpeg, embed Spotify ID3 tags
-        and cover art via mutagen, and return (mp3_path, thumb_path, duration_sec, work_dir).
+        Download audio from YouTube (with SoundCloud fallback), convert to MP3 via ffmpeg,
+        embed Spotify ID3 tags and cover art via mutagen, and return (mp3_path, thumb_path, duration_sec, work_dir).
         """
         work_dir = self.settings.temp_dir / job_id
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +344,7 @@ class YouTubeAudioService:
             query,
             output_template,
             self.settings.mp3_bitrate,
+            expected_duration_ms,
         )
 
         mp3_candidates = list(work_dir.glob("*.mp3"))
@@ -272,35 +380,50 @@ class YouTubeAudioService:
 
         return mp3_path, thumb_path, duration_sec, work_dir
 
-    def _download_mp3_sync(self, query: str, output_template: str, bitrate: str) -> int:
+    def _download_mp3_sync(
+        self,
+        query: str,
+        output_template: str,
+        bitrate: str,
+        expected_duration_ms: int = 0,
+    ) -> int:
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
-        for prefix, fmt in (
-            ("ytsearch1", "bestaudio/best[acodec!=none]/best"),
-            ("ytsearch1", "best"),
-            ("scsearch1", "bestaudio/best"),
-        ):
-            ydl_opts = {
-                **base_opts,
-                "format": fmt,
-                "outtmpl": output_template,
-                "postprocessors": [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": bitrate,
-                    }
-                ],
-            }
-            if prefix == "scsearch1":
-                ydl_opts.pop("cookiefile", None)
-                ydl_opts.pop("extractor_args", None)
+        plans = (
+            ("ytsearch5", "bestaudio/best[acodec!=none]/best", True),
+            ("scsearch8", "bestaudio/best", False),
+        )
+        for prefix, fmt, is_yt in plans:
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    result = ydl.extract_info(f"{prefix}:{query}", download=True)
-                    entries = result.get("entries") if isinstance(result, dict) else None
-                    info = entries[0] if entries else result
-                    return int((info or {}).get("duration") or 0)
+                raw_entries = self._search_candidates_sync(prefix, query, 8, use_cookies=is_yt)
+                ranked = self._rank_candidates(raw_entries, query, expected_duration_ms)
+                for cand in ranked[:3]:
+                    target_url = self._candidate_target_url(cand, prefix)
+                    if not target_url:
+                        continue
+                    ydl_opts = {
+                        **base_opts,
+                        "format": fmt,
+                        "outtmpl": output_template,
+                        "postprocessors": [
+                            {
+                                "key": "FFmpegExtractAudio",
+                                "preferredcodec": "mp3",
+                                "preferredquality": bitrate,
+                            }
+                        ],
+                    }
+                    if not is_yt:
+                        ydl_opts.pop("cookiefile", None)
+                        ydl_opts.pop("extractor_args", None)
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(target_url, download=True)
+                            return int((info or {}).get("duration") or 0)
+                    except Exception as exc:
+                        last_error = exc
+                        if is_yt and "Sign in to confirm" in str(exc):
+                            break
             except Exception as exc:
                 last_error = exc
         raise RuntimeError(f"Audio download failed for {query}: {last_error}")
