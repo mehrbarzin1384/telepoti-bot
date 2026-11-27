@@ -33,6 +33,32 @@ class YouTubeAudioService:
         self._cache: dict[str, CachedStream] = {}
         self._inflight: dict[str, asyncio.Future[CachedStream]] = {}
         self._http = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+        self._cookie_file_path: Path | None = self._prepare_cookie_file()
+
+    def _prepare_cookie_file(self) -> Path | None:
+        if self.settings.yt_cookies_file:
+            candidate = Path(self.settings.yt_cookies_file)
+            if candidate.exists():
+                return candidate
+        if self.settings.yt_cookies.strip():
+            self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+            cookie_path = self.settings.temp_dir / "yt_cookies.txt"
+            cookie_path.write_text(self.settings.yt_cookies.strip() + "\n", encoding="utf-8")
+            return cookie_path
+        return None
+
+    def _base_ytdlp_opts(self) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+        }
+        if self._cookie_file_path and self._cookie_file_path.exists():
+            opts["cookiefile"] = str(self._cookie_file_path)
+        else:
+            # On cloud datacenter IPs without cookies, android_vr / mweb often bypasses web bot checks.
+            opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "mweb", "web"]}}
+        return opts
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -101,10 +127,8 @@ class YouTubeAudioService:
     def _extract_stream_sync(self, query: str) -> dict[str, Any]:
         # Prefer AAC/M4A so iOS/macOS Telegram WebViews play natively, falling back to bestaudio.
         ydl_opts = {
+            **self._base_ytdlp_opts(),
             "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
             "default_search": "ytsearch1",
             "skip_download": True,
         }
@@ -230,10 +254,8 @@ class YouTubeAudioService:
 
     def _download_mp3_sync(self, query: str, output_template: str, bitrate: str) -> int:
         ydl_opts = {
+            **self._base_ytdlp_opts(),
             "format": "bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
             "outtmpl": output_template,
             "postprocessors": [
                 {

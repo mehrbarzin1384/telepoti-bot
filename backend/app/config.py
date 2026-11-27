@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     download_temp_dir: str = "./data/tmp_downloads"
     mp3_bitrate: str = "320"
     stream_cache_ttl_seconds: int = 3600
+    yt_cookies: str = ""
+    yt_cookies_file: str = ""
     allow_dev_user: bool = False
     cors_origins: str = ""
     api_host: str = "0.0.0.0"
