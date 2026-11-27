@@ -39,7 +39,11 @@ class YouTubeAudioService:
         if self.settings.yt_cookies_file:
             candidate = Path(self.settings.yt_cookies_file)
             if candidate.exists():
-                return candidate
+                # Copy into writable temp_dir because yt-dlp writes updated cookies back to cookiefile.
+                self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+                writable_path = self.settings.temp_dir / "yt_cookies.txt"
+                shutil.copyfile(candidate, writable_path)
+                return writable_path
         if self.settings.yt_cookies.strip():
             self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
             cookie_path = self.settings.temp_dir / "yt_cookies.txt"
