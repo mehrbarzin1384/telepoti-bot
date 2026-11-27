@@ -21,6 +21,7 @@ class CachedStream:
     title: str
     duration: int
     ext: str
+    protocol: str
     http_headers: dict[str, str]
     expires_at: float
 
@@ -117,6 +118,7 @@ class YouTubeAudioService:
                 title=info.get("title") or query,
                 duration=int(info.get("duration") or 0),
                 ext=info.get("ext") or "m4a",
+                protocol=info.get("protocol") or "",
                 http_headers=dict(info.get("http_headers") or {}),
                 expires_at=self._compute_expiry(stream_url),
             )
@@ -135,9 +137,9 @@ class YouTubeAudioService:
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
         for prefix, fmt in (
-            ("ytsearch1", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[acodec!=none]/best"),
+            ("ytsearch1", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best"),
             ("ytsearch1", "best"),
-            ("scsearch1", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"),
+            ("scsearch1", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"),
         ):
             ydl_opts = {
                 **base_opts,

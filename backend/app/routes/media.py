@@ -81,6 +81,38 @@ async def proxy_audio_stream(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Stream unavailable: {exc}") from exc
 
+    is_hls = (
+        cached_stream.protocol.startswith("m3u8")
+        or ".m3u8" in cached_stream.stream_url.lower()
+    )
+    if is_hls:
+        header_lines = "".join(f"{k}: {v}\r\n" for k, v in cached_stream.http_headers.items())
+        cmd = ["ffmpeg", "-loglevel", "error"]
+        if header_lines:
+            cmd.extend(["-headers", header_lines])
+        cmd.extend(["-i", cached_stream.stream_url, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1"])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def hls_stream():
+            try:
+                assert proc.stdout is not None
+                while True:
+                    chunk = await proc.stdout.read(32768)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+
+        return StreamingResponse(hls_stream(), media_type="audio/mpeg")
+
     headers = dict(cached_stream.http_headers)
     if range_header:
         headers["Range"] = range_header

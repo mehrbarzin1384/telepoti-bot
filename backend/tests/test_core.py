@@ -101,6 +101,7 @@ class CoreTests(unittest.TestCase):
                     title="Daft Punk - Get Lucky",
                     duration=369,
                     ext="m4a",
+                    protocol="https",
                     http_headers={},
                     expires_at=time.time() + 600,
                 )
