@@ -1,0 +1,302 @@
+import asyncio
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+import httpx
+import yt_dlp
+from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, ID3NoHeaderError
+from mutagen.mp3 import MP3
+
+from app.config import Settings
+
+
+@dataclass
+class CachedStream:
+    query: str
+    stream_url: str
+    title: str
+    duration: int
+    ext: str
+    http_headers: dict[str, str]
+    expires_at: float
+
+
+class YouTubeAudioService:
+    """Handles yt-dlp audio stream extraction (with TTL cache) and MP3 download/tagging."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._cache: dict[str, CachedStream] = {}
+        self._inflight: dict[str, asyncio.Future[CachedStream]] = {}
+        self._http = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    @staticmethod
+    def _normalize_key(query: str) -> str:
+        return re.sub(r"\s+", " ", query.strip().lower())
+
+    @staticmethod
+    def _sanitize_filename(value: str) -> str:
+        cleaned = re.sub(r'[\\/:*?"<>|]+', "_", value).strip()
+        return cleaned[:100] or "track"
+
+    def _compute_expiry(self, stream_url: str) -> float:
+        default_expiry = time.time() + self.settings.stream_cache_ttl_seconds
+        try:
+            parsed = urlparse(stream_url)
+            expire_vals = parse_qs(parsed.query).get("expire")
+            if expire_vals:
+                yt_expire = float(expire_vals[0]) - 120
+                if yt_expire > time.time():
+                    return min(default_expiry, yt_expire)
+        except Exception:
+            pass
+        return default_expiry
+
+    async def get_stream(self, query: str) -> tuple[CachedStream, bool]:
+        """Return (CachedStream, from_cache) for a track query."""
+        key = self._normalize_key(query)
+        now = time.time()
+
+        cached = self._cache.get(key)
+        if cached and cached.expires_at > now:
+            return cached, True
+
+        if key in self._inflight:
+            result = await self._inflight[key]
+            return result, True
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[CachedStream] = loop.create_future()
+        self._inflight[key] = future
+
+        try:
+            info = await asyncio.to_thread(self._extract_stream_sync, query)
+            stream_url = info["url"]
+            entry = CachedStream(
+                query=query,
+                stream_url=stream_url,
+                title=info.get("title") or query,
+                duration=int(info.get("duration") or 0),
+                ext=info.get("ext") or "m4a",
+                http_headers=dict(info.get("http_headers") or {}),
+                expires_at=self._compute_expiry(stream_url),
+            )
+            self._cache[key] = entry
+            future.set_result(entry)
+            return entry, False
+        except Exception as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        finally:
+            self._inflight.pop(key, None)
+
+    def _extract_stream_sync(self, query: str) -> dict[str, Any]:
+        # Prefer AAC/M4A so iOS/macOS Telegram WebViews play natively, falling back to bestaudio.
+        ydl_opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "default_search": "ytsearch1",
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            result = ydl.extract_info(f"ytsearch1:{query}", download=False)
+            entries = result.get("entries") if isinstance(result, dict) else None
+            info = entries[0] if entries else result
+            if not info or not info.get("url"):
+                raise RuntimeError(f"No playable audio stream found for: {query}")
+            return info
+
+    async def search_tracks(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
+        """Search YouTube via yt-dlp flat extraction and return normalized track objects."""
+        return await asyncio.to_thread(self._search_tracks_sync, query, min(max(limit, 1), 25))
+
+    def _search_tracks_sync(self, query: str, limit: int) -> list[dict[str, Any]]:
+        ydl_opts = {
+            "extract_flat": True,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            result = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            entries = (result or {}).get("entries") or []
+
+        tracks: list[dict[str, Any]] = []
+        for entry in entries:
+            if not entry or not entry.get("id"):
+                continue
+            video_id = str(entry["id"])
+            raw_title = str(entry.get("title") or "Unknown Track").strip()
+            uploader = str(entry.get("uploader") or entry.get("channel") or "YouTube").strip()
+            artist = uploader
+            title = raw_title
+            if " - " in raw_title:
+                left, right = raw_title.split(" - ", 1)
+                if left.strip() and right.strip():
+                    artist = left.strip()
+                    title = right.strip()
+
+            thumbs = entry.get("thumbnails") or []
+            cover_url = ""
+            if thumbs and isinstance(thumbs, list):
+                cover_url = str(thumbs[-1].get("url") or "")
+            if not cover_url:
+                cover_url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+
+            duration_sec = float(entry.get("duration") or 0)
+            tracks.append(
+                {
+                    "id": f"yt:{video_id}",
+                    "title": title,
+                    "artist": artist,
+                    "artists": [artist],
+                    "album": "YouTube Audio",
+                    "cover_url": cover_url,
+                    "duration_ms": int(duration_sec * 1000),
+                    "spotify_url": f"https://www.youtube.com/watch?v={video_id}",
+                }
+            )
+        return tracks
+
+    async def download_tagged_mp3(
+        self,
+        job_id: str,
+        title: str,
+        artist: str,
+        album: str,
+        cover_url: str,
+    ) -> tuple[Path, Path | None, int, Path]:
+        """
+        Download audio from YouTube, convert to MP3 via ffmpeg, embed Spotify ID3 tags
+        and cover art via mutagen, and return (mp3_path, thumb_path, duration_sec, work_dir).
+        """
+        work_dir = self.settings.temp_dir / job_id
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_name = self._sanitize_filename(f"{artist} - {title}")
+        output_template = str(work_dir / f"{safe_name}.%(ext)s")
+        query = f"{artist} - {title}".strip(" -")
+
+        duration_sec = await asyncio.to_thread(
+            self._download_mp3_sync,
+            query,
+            output_template,
+            self.settings.mp3_bitrate,
+        )
+
+        mp3_candidates = list(work_dir.glob("*.mp3"))
+        if not mp3_candidates:
+            raise RuntimeError("MP3 conversion failed. Ensure ffmpeg is installed and on PATH.")
+        mp3_path = mp3_candidates[0]
+
+        cover_bytes: bytes | None = None
+        cover_mime = "image/jpeg"
+        thumb_path: Path | None = None
+        if cover_url:
+            cover_bytes, cover_mime = await self._fetch_cover(cover_url)
+            if cover_bytes:
+                thumb_path = work_dir / "thumb.jpg"
+                thumb_path.write_bytes(cover_bytes)
+
+        await asyncio.to_thread(
+            self._embed_id3_tags_sync,
+            mp3_path,
+            title,
+            artist,
+            album,
+            cover_bytes,
+            cover_mime,
+        )
+
+        if duration_sec <= 0:
+            try:
+                audio = MP3(mp3_path)
+                duration_sec = int(audio.info.length)
+            except Exception:
+                duration_sec = 0
+
+        return mp3_path, thumb_path, duration_sec, work_dir
+
+    def _download_mp3_sync(self, query: str, output_template: str, bitrate: str) -> int:
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "outtmpl": output_template,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": bitrate,
+                }
+            ],
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            result = ydl.extract_info(f"ytsearch1:{query}", download=True)
+            entries = result.get("entries") if isinstance(result, dict) else None
+            info = entries[0] if entries else result
+            return int((info or {}).get("duration") or 0)
+
+    async def _fetch_cover(self, cover_url: str) -> tuple[bytes | None, str]:
+        try:
+            resp = await self._http.get(cover_url)
+            if resp.status_code == 200 and resp.content:
+                mime = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+                return resp.content, mime
+        except Exception:
+            pass
+        return None, "image/jpeg"
+
+    @staticmethod
+    def _embed_id3_tags_sync(
+        mp3_path: Path,
+        title: str,
+        artist: str,
+        album: str,
+        cover_bytes: bytes | None,
+        cover_mime: str,
+    ) -> None:
+        try:
+            tags = ID3(mp3_path)
+        except ID3NoHeaderError:
+            tags = ID3()
+
+        tags.delall("TIT2")
+        tags.delall("TPE1")
+        tags.delall("TALB")
+        tags.delall("APIC")
+
+        if title:
+            tags.add(TIT2(encoding=3, text=title))
+        if artist:
+            tags.add(TPE1(encoding=3, text=artist))
+        if album:
+            tags.add(TALB(encoding=3, text=album))
+        if cover_bytes:
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime=cover_mime,
+                    type=3,
+                    desc="Cover",
+                    data=cover_bytes,
+                )
+            )
+        tags.save(mp3_path, v2_version=3)
+
+    @staticmethod
+    def cleanup_work_dir(work_dir: Path | None) -> None:
+        if work_dir and work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
