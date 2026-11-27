@@ -131,29 +131,32 @@ class YouTubeAudioService:
             self._inflight.pop(key, None)
 
     def _extract_stream_sync(self, query: str) -> dict[str, Any]:
-        # Prefer AAC/M4A so iOS/macOS Telegram WebViews play natively, falling back to any playable format.
+        # Try YouTube first, then automatically fall back to SoundCloud (scsearch1) if YouTube blocks the IP.
         base_opts = self._base_ytdlp_opts()
-        for fmt in (
-            "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[acodec!=none]/best",
-            "best",
+        last_error: Exception | None = None
+        for prefix, fmt in (
+            ("ytsearch1", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[acodec!=none]/best"),
+            ("ytsearch1", "best"),
+            ("scsearch1", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"),
         ):
             ydl_opts = {
                 **base_opts,
                 "format": fmt,
-                "default_search": "ytsearch1",
                 "skip_download": True,
             }
+            if prefix == "scsearch1":
+                ydl_opts.pop("cookiefile", None)
+                ydl_opts.pop("extractor_args", None)
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    result = ydl.extract_info(f"ytsearch1:{query}", download=False)
+                    result = ydl.extract_info(f"{prefix}:{query}", download=False)
                     entries = result.get("entries") if isinstance(result, dict) else None
                     info = entries[0] if entries else result
                     if info and info.get("url"):
                         return info
-            except yt_dlp.utils.DownloadError as exc:
-                if fmt == "best" or "Requested format is not available" not in str(exc):
-                    raise
-        raise RuntimeError(f"No playable audio stream found for: {query}")
+            except Exception as exc:
+                last_error = exc
+        raise RuntimeError(f"No playable audio stream found for: {query} ({last_error})")
 
     async def search_tracks(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         """Search YouTube via yt-dlp flat extraction and return normalized track objects."""
@@ -269,7 +272,12 @@ class YouTubeAudioService:
 
     def _download_mp3_sync(self, query: str, output_template: str, bitrate: str) -> int:
         base_opts = self._base_ytdlp_opts()
-        for fmt in ("bestaudio/best[acodec!=none]/best", "best"):
+        last_error: Exception | None = None
+        for prefix, fmt in (
+            ("ytsearch1", "bestaudio/best[acodec!=none]/best"),
+            ("ytsearch1", "best"),
+            ("scsearch1", "bestaudio/best"),
+        ):
             ydl_opts = {
                 **base_opts,
                 "format": fmt,
@@ -282,16 +290,18 @@ class YouTubeAudioService:
                     }
                 ],
             }
+            if prefix == "scsearch1":
+                ydl_opts.pop("cookiefile", None)
+                ydl_opts.pop("extractor_args", None)
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    result = ydl.extract_info(f"ytsearch1:{query}", download=True)
+                    result = ydl.extract_info(f"{prefix}:{query}", download=True)
                     entries = result.get("entries") if isinstance(result, dict) else None
                     info = entries[0] if entries else result
                     return int((info or {}).get("duration") or 0)
-            except yt_dlp.utils.DownloadError as exc:
-                if fmt == "best" or "Requested format is not available" not in str(exc):
-                    raise
-        return 0
+            except Exception as exc:
+                last_error = exc
+        raise RuntimeError(f"Audio download failed for {query}: {last_error}")
 
     async def _fetch_cover(self, cover_url: str) -> tuple[bytes | None, str]:
         try:
