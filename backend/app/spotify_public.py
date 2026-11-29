@@ -117,16 +117,22 @@ class SpotifyPublicClient:
         data = self.parse_embed_html(resp.text, kind, spotify_id)
         if kind == "playlist" and data.get("playlist"):
             session_token = self._extract_session_token(resp.text)
-            if session_token and len(data.get("tracks") or []) >= 100:
-                extra_tracks = await self._fetch_remaining_playlist_tracks(
-                    spotify_id=spotify_id,
+            if session_token:
+                if len(data.get("tracks") or []) >= 100:
+                    extra_tracks = await self._fetch_remaining_playlist_tracks(
+                        spotify_id=spotify_id,
+                        session_token=session_token,
+                        already_loaded=data["tracks"],
+                        fallback_cover=data["playlist"].get("cover_url", ""),
+                    )
+                    if extra_tracks:
+                        data["tracks"].extend(extra_tracks)
+                        data["playlist"]["track_count"] = len(data["tracks"])
+                await self._enrich_tracks_metadata(
+                    tracks=data["tracks"],
                     session_token=session_token,
-                    already_loaded=data["tracks"],
                     fallback_cover=data["playlist"].get("cover_url", ""),
                 )
-                if extra_tracks:
-                    data["tracks"].extend(extra_tracks)
-                    data["playlist"]["track_count"] = len(data["tracks"])
         return data
 
     @staticmethod
@@ -231,6 +237,48 @@ class SpotifyPublicClient:
 
         results = await asyncio.gather(*(fetch_meta(tid) for tid in extra_uris))
         return [track for track in results if track is not None]
+
+    async def _enrich_tracks_metadata(
+        self,
+        tracks: list[dict[str, Any]],
+        session_token: str,
+        fallback_cover: str,
+    ) -> None:
+        """Populate per-track cover art and album name for tracks that only have the playlist cover."""
+        targets = [
+            t for t in tracks
+            if t.get("id") and (not t.get("cover_url") or t.get("cover_url") == fallback_cover)
+        ]
+        if not targets:
+            return
+
+        headers = {"Authorization": f"Bearer {session_token}", "Accept": "application/json"}
+        sem = asyncio.Semaphore(20)
+
+        async def enrich_one(track: dict[str, Any]) -> None:
+            gid = _track_id_to_gid(str(track["id"]))
+            if not gid:
+                return
+            async with sem:
+                try:
+                    r = await self._http.get(
+                        f"https://spclient.wg.spotify.com/metadata/4/track/{gid}",
+                        headers=headers,
+                        timeout=8.0,
+                    )
+                    if r.status_code != 200:
+                        return
+                    meta = r.json()
+                    album_obj = meta.get("album") or {}
+                    if not track.get("album") and album_obj.get("name"):
+                        track["album"] = album_obj["name"]
+                    images = (album_obj.get("cover_group") or {}).get("image") or []
+                    if images and images[0].get("file_id"):
+                        track["cover_url"] = f"https://i.scdn.co/image/{images[0]['file_id']}"
+                except Exception:
+                    return
+
+        await asyncio.gather(*(enrich_one(t) for t in targets))
 
     @staticmethod
     def parse_embed_html(html_text: str, kind: str, spotify_id: str) -> dict[str, Any]:

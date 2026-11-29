@@ -281,6 +281,13 @@ class YouTubeAudioService:
             "https://api.piped.private.coffee",
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.adminforge.de",
+            "https://pipedapi.drgns.space",
+            "https://pipedapi.leptons.xyz",
+            "https://pipedapi.nosebs.ru",
+            "https://pipedapi.smnz.de",
+            "https://pipedapi.us.projectsegfau.lt",
+            "https://pipedapi.in.projectsegfau.lt",
+            "https://api-piped.mha.fi",
         )
         for base in instances:
             try:
@@ -451,6 +458,7 @@ class YouTubeAudioService:
         bitrate: str,
         expected_duration_ms: int = 0,
     ) -> int:
+        clean_query = re.sub(r"\s*,\s*", " ", query).strip()
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
         plans = (
@@ -459,8 +467,8 @@ class YouTubeAudioService:
         )
         for prefix, fmt, is_yt in plans:
             try:
-                raw_entries = self._search_candidates_sync(prefix, query, 8, use_cookies=is_yt)
-                ranked = self._rank_candidates(raw_entries, query, expected_duration_ms)
+                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=is_yt)
+                ranked = self._rank_candidates(raw_entries, clean_query, expected_duration_ms)
                 for cand in ranked[:3]:
                     target_url = self._candidate_target_url(cand, prefix)
                     if not target_url:
@@ -490,6 +498,25 @@ class YouTubeAudioService:
                             break
             except Exception as exc:
                 last_error = exc
+
+        piped_info = self._try_piped_stream_sync(clean_query, expected_duration_ms)
+        if piped_info and piped_info.get("url"):
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "outtmpl": output_template,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": bitrate,
+                    }
+                ],
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([piped_info["url"]])
+            return int(piped_info.get("duration") or 0)
+
         raise RuntimeError(f"Audio download failed for {query}: {last_error}")
 
     async def _fetch_cover(self, cover_url: str) -> tuple[bytes | None, str]:
