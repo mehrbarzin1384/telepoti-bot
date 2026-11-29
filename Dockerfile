@@ -10,8 +10,14 @@ RUN npm run build
 FROM python:3.12-slim
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg nodejs && \
+    apt-get install -y --no-install-recommends ffmpeg nodejs npm git && \
     rm -rf /var/lib/apt/lists/*
+
+# Build bgutil YouTube PO Token provider server on 127.0.0.1:4416
+RUN git clone --single-branch --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil && \
+    cd /opt/bgutil/server && \
+    npm ci && \
+    npx tsc
 
 WORKDIR /app/backend
 
@@ -30,4 +36,4 @@ ENV PORT=7860
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js >/dev/null 2>&1 & exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]

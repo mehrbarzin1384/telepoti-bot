@@ -235,16 +235,24 @@ class YouTubeAudioService:
     def _extract_stream_sync(self, query: str, expected_duration_ms: int = 0) -> dict[str, Any]:
         # Clean commas from multi-artist Spotify strings (e.g. "Artist1, Artist2 - Track") for cleaner search matching.
         clean_query = re.sub(r"\s*,\s*", " ", query).strip()
-        # Try YouTube (ranked top-5) first, then SoundCloud (ranked top-8, rejecting 30s Go+ previews).
+        # Waterfall across multiple providers so a 403/bot-block on one never stops playback.
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
-        plans = (
-            ("ytsearch5", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best", True),
-            ("scsearch8", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", False),
+
+        plans: list[tuple[str, str, bool, bool]] = []
+        if self._cookie_file_path and self._cookie_file_path.exists():
+            plans.append(("ytsearch5", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best", True, True))
+        plans.extend(
+            [
+                ("ytsearch5", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best", True, False),
+                ("scsearch8", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", False, False),
+                ("bilisearch5", "bestaudio/best", False, False),
+            ]
         )
-        for prefix, fmt, is_yt in plans:
+
+        for prefix, fmt, is_yt, use_cookies in plans:
             try:
-                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=is_yt)
+                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=use_cookies)
                 ranked = self._rank_candidates(raw_entries, clean_query, expected_duration_ms)
                 for cand in ranked[:3]:
                     target_url = self._candidate_target_url(cand, prefix)
@@ -255,10 +263,11 @@ class YouTubeAudioService:
                         "format": fmt,
                         "skip_download": True,
                     }
-                    if not is_yt:
+                    if not use_cookies:
                         ydl_opts.pop("cookiefile", None)
+                    if not is_yt:
                         ydl_opts.pop("extractor_args", None)
-                        if ImpersonateTarget is not None:
+                        if prefix.startswith("sc") and ImpersonateTarget is not None:
                             ydl_opts["impersonate"] = ImpersonateTarget("chrome")
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -275,11 +284,60 @@ class YouTubeAudioService:
             except Exception as exc:
                 last_error = exc
 
+        audius_info = self._try_audius_stream_sync(clean_query, expected_duration_ms)
+        if audius_info:
+            return audius_info
+
         piped_info = self._try_piped_stream_sync(clean_query, expected_duration_ms)
         if piped_info:
             return piped_info
 
         raise RuntimeError(f"No playable audio stream found for: {query} ({last_error})")
+
+    def _try_audius_stream_sync(
+        self, query: str, expected_duration_ms: int = 0
+    ) -> dict[str, Any] | None:
+        """Fallback to Audius public catalog API when YouTube/SoundCloud block cloud IPs."""
+        try:
+            resp = httpx.get(
+                "https://discoveryprovider.audius.co/v1/tracks/search",
+                params={"query": query},
+                timeout=6.0,
+                follow_redirects=True,
+            )
+            if resp.status_code != 200:
+                return None
+            tracks = resp.json().get("data") or []
+            mapped = [
+                {
+                    "id": str(t.get("id") or ""),
+                    "title": str(t.get("title") or "").replace("_", " "),
+                    "uploader": str((t.get("user") or {}).get("name") or ""),
+                    "duration": float(t.get("duration") or 0),
+                    "url": f"https://discoveryprovider.audius.co/v1/tracks/{t.get('id')}/stream",
+                }
+                for t in tracks
+                if t.get("id") and t.get("is_streamable", True)
+            ]
+            ranked = self._rank_candidates(mapped, query, expected_duration_ms)
+            if not ranked:
+                return None
+            best = ranked[0]
+            # Require at least some token match so unrelated Audius uploads aren't played.
+            q_tokens = self._tokenize(query)
+            c_tokens = self._tokenize(f"{best['title']} {best['uploader']}")
+            if q_tokens and len(q_tokens & c_tokens) == 0:
+                return None
+            return {
+                "url": best["url"],
+                "title": best["title"] or query,
+                "duration": int(best["duration"]),
+                "ext": "mp3",
+                "protocol": "https",
+                "http_headers": {},
+            }
+        except Exception:
+            return None
 
     def _try_piped_stream_sync(
         self, query: str, expected_duration_ms: int = 0
@@ -461,13 +519,21 @@ class YouTubeAudioService:
         clean_query = re.sub(r"\s*,\s*", " ", query).strip()
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
-        plans = (
-            ("ytsearch5", "bestaudio/best[acodec!=none]/best", True),
-            ("scsearch8", "bestaudio/best", False),
+
+        plans: list[tuple[str, str, bool, bool]] = []
+        if self._cookie_file_path and self._cookie_file_path.exists():
+            plans.append(("ytsearch5", "bestaudio/best[acodec!=none]/best", True, True))
+        plans.extend(
+            [
+                ("ytsearch5", "bestaudio/best[acodec!=none]/best", True, False),
+                ("scsearch8", "bestaudio/best", False, False),
+                ("bilisearch5", "bestaudio/best", False, False),
+            ]
         )
-        for prefix, fmt, is_yt in plans:
+
+        for prefix, fmt, is_yt, use_cookies in plans:
             try:
-                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=is_yt)
+                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=use_cookies)
                 ranked = self._rank_candidates(raw_entries, clean_query, expected_duration_ms)
                 for cand in ranked[:3]:
                     target_url = self._candidate_target_url(cand, prefix)
@@ -485,10 +551,11 @@ class YouTubeAudioService:
                             }
                         ],
                     }
-                    if not is_yt:
+                    if not use_cookies:
                         ydl_opts.pop("cookiefile", None)
+                    if not is_yt:
                         ydl_opts.pop("extractor_args", None)
-                        if ImpersonateTarget is not None:
+                        if prefix.startswith("sc") and ImpersonateTarget is not None:
                             ydl_opts["impersonate"] = ImpersonateTarget("chrome")
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -501,23 +568,26 @@ class YouTubeAudioService:
             except Exception as exc:
                 last_error = exc
 
-        piped_info = self._try_piped_stream_sync(clean_query, expected_duration_ms)
-        if piped_info and piped_info.get("url"):
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "outtmpl": output_template,
-                "postprocessors": [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": bitrate,
-                    }
-                ],
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([piped_info["url"]])
-            return int(piped_info.get("duration") or 0)
+        for fallback in (
+            self._try_audius_stream_sync(clean_query, expected_duration_ms),
+            self._try_piped_stream_sync(clean_query, expected_duration_ms),
+        ):
+            if fallback and fallback.get("url"):
+                ydl_opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "outtmpl": output_template,
+                    "postprocessors": [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": bitrate,
+                        }
+                    ],
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([fallback["url"]])
+                return int(fallback.get("duration") or 0)
 
         raise RuntimeError(f"Audio download failed for {query}: {last_error}")
 
