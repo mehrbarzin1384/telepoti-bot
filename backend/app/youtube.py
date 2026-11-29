@@ -83,7 +83,8 @@ class YouTubeAudioService:
 
     @staticmethod
     def _tokenize(text: str) -> set[str]:
-        return set(re.findall(r"[a-z0-9]+", text.lower()))
+        stopwords = {"the", "a", "an", "of", "in", "on", "at", "to", "and", "feat", "ft"}
+        return {tok for tok in re.findall(r"[a-z0-9]+", text.lower()) if tok not in stopwords and len(tok) > 1}
 
     @classmethod
     def _score_candidate(
@@ -91,13 +92,14 @@ class YouTubeAudioService:
     ) -> float | None:
         """
         Score a search result candidate by title/artist match and duration closeness.
-        Returns None for obvious 30s SoundCloud Go+ previews when a full track is expected.
+        Returns None for 30s Go+ previews, mismatched durations, or unrelated tracks.
         """
         dur = float(entry.get("duration") or 0)
         if expected_duration_sec > 50 and 0 < dur <= 35:
             return None
+        if expected_duration_sec > 0 and dur > 0 and abs(dur - expected_duration_sec) > 45:
+            return None
         if expected_duration_sec <= 0 and 28.0 <= dur <= 32.0:
-            # Penalize likely 30s previews even when expected duration is unknown.
             return -100.0
 
         title_text = str(entry.get("title") or "")
@@ -107,6 +109,9 @@ class YouTubeAudioService:
 
         overlap = len(query_tokens & candidate_tokens)
         coverage = overlap / max(len(query_tokens), 1)
+        if query_tokens and coverage < 0.45:
+            return None
+
         score = coverage * 60.0
 
         # Penalize common unwanted variants unless requested in the query.
@@ -246,7 +251,6 @@ class YouTubeAudioService:
             [
                 ("ytsearch5", "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best", True, False),
                 ("scsearch8", "bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", False, False),
-                ("bilisearch5", "bestaudio/best", False, False),
             ]
         )
 
@@ -323,10 +327,9 @@ class YouTubeAudioService:
             if not ranked:
                 return None
             best = ranked[0]
-            # Require at least some token match so unrelated Audius uploads aren't played.
             q_tokens = self._tokenize(query)
             c_tokens = self._tokenize(f"{best['title']} {best['uploader']}")
-            if q_tokens and len(q_tokens & c_tokens) == 0:
+            if q_tokens and (len(q_tokens & c_tokens) / len(q_tokens)) < 0.6:
                 return None
             return {
                 "url": best["url"],
@@ -527,7 +530,6 @@ class YouTubeAudioService:
             [
                 ("ytsearch5", "bestaudio/best[acodec!=none]/best", True, False),
                 ("scsearch8", "bestaudio/best", False, False),
-                ("bilisearch5", "bestaudio/best", False, False),
             ]
         )
 
