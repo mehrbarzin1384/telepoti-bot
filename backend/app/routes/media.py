@@ -96,10 +96,39 @@ async def proxy_audio_stream(
     )
     if is_hls:
         header_lines = "".join(f"{k}: {v}\r\n" for k, v in cached_stream.http_headers.items())
-        cmd = ["ffmpeg", "-loglevel", "error"]
+        cmd = [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ]
         if header_lines:
             cmd.extend(["-headers", header_lines])
-        cmd.extend(["-i", cached_stream.stream_url, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1"])
+        cmd.extend(
+            [
+                "-i",
+                cached_stream.stream_url,
+                "-fflags",
+                "+nobuffer",
+                "-flags",
+                "low_delay",
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                "-q:a",
+                "4",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ]
+        )
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -111,7 +140,7 @@ async def proxy_audio_stream(
             try:
                 assert proc.stdout is not None
                 while True:
-                    chunk = await proc.stdout.read(32768)
+                    chunk = await proc.stdout.read(16384)
                     if not chunk:
                         break
                     yield chunk
@@ -171,7 +200,21 @@ async def _process_download_job(
     spotify_public: SpotifyPublicClient,
 ) -> None:
     work_dir = None
+    track_key = f"{payload.artist.strip().lower()}::{payload.title.strip().lower()}"
     try:
+        cached_audio = await db.get_cached_audio(track_key)
+        if cached_audio and cached_audio.get("file_id"):
+            try:
+                await db.update_download_job(job_id, "sending")
+                await bot_service.send_cached_audio_to_user(
+                    telegram_user_id=payload.telegram_user_id,
+                    file_id=str(cached_audio["file_id"]),
+                )
+                await db.update_download_job(job_id, "completed")
+                return
+            except Exception as cache_exc:
+                logger.warning("Cached Telegram file_id failed, re-downloading: %s", cache_exc)
+
         await db.update_download_job(job_id, "downloading")
         cover_url = payload.cover_url
         if payload.spotify_url and "open.spotify.com/track/" in payload.spotify_url:
@@ -188,7 +231,7 @@ async def _process_download_job(
             expected_duration_ms=payload.duration_ms,
         )
         await db.update_download_job(job_id, "sending")
-        await bot_service.send_audio_to_user(
+        file_id = await bot_service.send_audio_to_user(
             telegram_user_id=payload.telegram_user_id,
             mp3_path=mp3_path,
             title=payload.title,
@@ -196,6 +239,14 @@ async def _process_download_job(
             duration=duration_sec,
             thumb_path=thumb_path,
         )
+        if file_id:
+            await db.save_cached_audio(
+                track_key=track_key,
+                file_id=file_id,
+                title=payload.title,
+                performer=payload.artist,
+                duration=duration_sec,
+            )
         await db.update_download_job(job_id, "completed")
     except Exception as exc:
         logger.exception("Download job %s failed", job_id)

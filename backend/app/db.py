@@ -86,6 +86,18 @@ class Database:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cached_telegram_audio (
+                    track_key TEXT PRIMARY KEY,
+                    file_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    performer TEXT NOT NULL DEFAULT '',
+                    duration INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
 
     async def upsert_tokens(
         self,
@@ -455,4 +467,59 @@ class Database:
             conn.execute(
                 "DELETE FROM saved_tracks WHERE telegram_user_id = ? AND track_id = ?",
                 (telegram_user_id, track_id),
+            )
+
+    async def get_cached_audio(self, track_key: str) -> dict[str, Any] | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_cached_audio_sync, track_key)
+
+    def _get_cached_audio_sync(self, track_key: str) -> dict[str, Any] | None:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM cached_telegram_audio WHERE track_key = ?",
+                (track_key,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    async def save_cached_audio(
+        self,
+        track_key: str,
+        file_id: str,
+        title: str,
+        performer: str,
+        duration: int,
+    ) -> None:
+        async with self._lock:
+            await asyncio.to_thread(
+                self._save_cached_audio_sync,
+                track_key,
+                file_id,
+                title,
+                performer,
+                duration,
+            )
+
+    def _save_cached_audio_sync(
+        self,
+        track_key: str,
+        file_id: str,
+        title: str,
+        performer: str,
+        duration: int,
+    ) -> None:
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO cached_telegram_audio (
+                    track_key, file_id, title, performer, duration, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_key) DO UPDATE SET
+                    file_id = excluded.file_id,
+                    title = excluded.title,
+                    performer = excluded.performer,
+                    duration = excluded.duration,
+                    updated_at = excluded.updated_at
+                """,
+                (track_key, file_id, title, performer, duration, time.time()),
             )

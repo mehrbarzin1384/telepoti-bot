@@ -86,14 +86,14 @@ class TelegramBotService:
         performer: str,
         duration: int = 0,
         thumb_path: Path | None = None,
-    ) -> None:
+    ) -> str | None:
         if not self.bot:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured.")
 
         audio_file = FSInputFile(mp3_path, filename=mp3_path.name)
         thumb_file = FSInputFile(thumb_path) if thumb_path and thumb_path.exists() else None
 
-        await self.bot.send_audio(
+        sent = await self.bot.send_audio(
             chat_id=telegram_user_id,
             audio=audio_file,
             title=title or None,
@@ -101,6 +101,16 @@ class TelegramBotService:
             duration=duration if duration > 0 else None,
             thumbnail=thumb_file,
         )
+        return sent.audio.file_id if sent.audio else None
+
+    async def send_cached_audio_to_user(
+        self,
+        telegram_user_id: int,
+        file_id: str,
+    ) -> None:
+        if not self.bot:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured.")
+        await self.bot.send_audio(chat_id=telegram_user_id, audio=file_id)
 
     async def close(self) -> None:
         if self.bot:

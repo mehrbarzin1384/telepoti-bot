@@ -88,6 +88,32 @@ export function App() {
   const isReady = Boolean(auth && (!auth.oauth_configured || auth.connected));
 
   const savedIds = useMemo(() => new Set(likedTracks.map((t) => t.id)), [likedTracks]);
+  const restoredFromLocalRef = useRef(false);
+  const storageKeyPlaylists = `telepoti_playlists_${tg.userId || "anon"}`;
+  const storageKeyFavorites = `telepoti_favorites_${tg.userId || "anon"}`;
+
+  const persistPlaylistsLocally = useCallback(
+    (items: Playlist[]) => {
+      try {
+        const urls = items.map((p) => p.spotify_url).filter((u): u is string => Boolean(u));
+        window.localStorage.setItem(storageKeyPlaylists, JSON.stringify(urls));
+      } catch {
+        // Ignore storage quota errors.
+      }
+    },
+    [storageKeyPlaylists],
+  );
+
+  const persistFavoritesLocally = useCallback(
+    (items: Track[]) => {
+      try {
+        window.localStorage.setItem(storageKeyFavorites, JSON.stringify(items));
+      } catch {
+        // Ignore storage quota errors.
+      }
+    },
+    [storageKeyFavorites],
+  );
 
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
@@ -201,6 +227,56 @@ export function App() {
     loadPlaylists();
   }, [isReady, loadLikedOrFavorites, loadPlaylists]);
 
+  // Restore saved playlists & favorites from localStorage if server ephemeral disk was reset.
+  useEffect(() => {
+    if (!isReady || isOAuthConnected || restoredFromLocalRef.current) return;
+    if (playlistsLoading || likedLoading) return;
+    restoredFromLocalRef.current = true;
+
+    const restore = async () => {
+      try {
+        if (playlists.length === 0) {
+          const rawUrls = window.localStorage.getItem(storageKeyPlaylists);
+          const urls: string[] = rawUrls ? JSON.parse(rawUrls) : [];
+          if (urls.length > 0) {
+            await Promise.allSettled(urls.map((u) => importSpotifyUrl(tg, u)));
+            await loadPlaylists();
+          }
+        } else {
+          persistPlaylistsLocally(playlists);
+        }
+
+        if (likedTracks.length === 0) {
+          const rawFavs = window.localStorage.getItem(storageKeyFavorites);
+          const favs: Track[] = rawFavs ? JSON.parse(rawFavs) : [];
+          if (favs.length > 0) {
+            await Promise.allSettled(favs.map((t) => saveFavorite(tg, t)));
+            await loadLikedOrFavorites(0, false);
+          }
+        } else {
+          persistFavoritesLocally(likedTracks);
+        }
+      } catch {
+        // Ignore localStorage parse errors.
+      }
+    };
+    restore();
+  }, [
+    isReady,
+    isOAuthConnected,
+    playlistsLoading,
+    likedLoading,
+    playlists,
+    likedTracks,
+    storageKeyPlaylists,
+    storageKeyFavorites,
+    persistPlaylistsLocally,
+    persistFavoritesLocally,
+    loadPlaylists,
+    loadLikedOrFavorites,
+    tg,
+  ]);
+
   // Debounced search against Spotify API (if OAuth) or YouTube (No-Dashboard mode)
   useEffect(() => {
     if (!isReady || activeTab !== "search") return;
@@ -256,7 +332,9 @@ export function App() {
     try {
       const result = await importSpotifyUrl(tg, url);
       if (result.playlist) {
-        await loadPlaylists();
+        const updated = await getPublicPlaylists(tg);
+        setPlaylists(updated.items);
+        persistPlaylistsLocally(updated.items);
         setSelectedPlaylist(result.playlist);
         setPlaylistTracks(result.tracks);
         setPlaylistTracksHasMore(false);
@@ -280,20 +358,30 @@ export function App() {
     await deletePublicPlaylist(tg, playlistId);
     setSelectedPlaylist(null);
     setPlaylistTracks([]);
-    await loadPlaylists();
+    const updated = await getPublicPlaylists(tg);
+    setPlaylists(updated.items);
+    persistPlaylistsLocally(updated.items);
   };
 
   const handleToggleSave = async (track: Track) => {
     const alreadySaved = savedIds.has(track.id);
     if (alreadySaved) {
-      setLikedTracks((prev) => prev.filter((item) => item.id !== track.id));
+      setLikedTracks((prev) => {
+        const next = prev.filter((item) => item.id !== track.id);
+        persistFavoritesLocally(next);
+        return next;
+      });
       try {
         await removeFavorite(tg, track.id);
       } catch {
         await loadLikedOrFavorites(0, false);
       }
     } else {
-      setLikedTracks((prev) => [track, ...prev]);
+      setLikedTracks((prev) => {
+        const next = [track, ...prev];
+        persistFavoritesLocally(next);
+        return next;
+      });
       try {
         await saveFavorite(tg, track);
       } catch {

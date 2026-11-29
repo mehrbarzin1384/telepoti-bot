@@ -18,7 +18,7 @@ from app.db import Database
 from app.main import app
 from app.security import create_oauth_state, verify_oauth_state, verify_telegram_init_data
 from app.spotify import normalize_track
-from app.spotify_public import SpotifyPublicClient
+from app.spotify_public import SpotifyPublicClient, _track_id_to_gid
 from app.youtube import CachedStream, YouTubeAudioService
 
 
@@ -262,6 +262,9 @@ class CoreTests(unittest.TestCase):
                     data = res.json()
                     self.assertFalse(data["oauth_configured"])
                     self.assertEqual(data["mode"], "no_dashboard")
+
+                    wh = client.post("/telegram/webhook", json={"update_id": 1})
+                    self.assertEqual(wh.status_code, 403)
             finally:
                 for k, v in old_env.items():
                     if v is None:
@@ -269,6 +272,28 @@ class CoreTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
                 get_settings.cache_clear()
+
+    def test_telegram_file_id_cache_and_gid_helper(self) -> None:
+        self.assertEqual(len(_track_id_to_gid("0SkQIOuG3Bx0RZNCoTPZKB")), 32)
+
+        async def check_cache() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "cache.db")
+                await db.init()
+                await db.save_cached_audio(
+                    "artist::song",
+                    "CQACAgIAAxkBAAIBZ2",
+                    "Song",
+                    "Artist",
+                    210,
+                )
+                row = await db.get_cached_audio("artist::song")
+                self.assertIsNotNone(row)
+                assert row is not None
+                self.assertEqual(row["file_id"], "CQACAgIAAxkBAAIBZ2")
+                self.assertEqual(row["duration"], 210)
+
+        asyncio.run(check_cache())
 
 
 if __name__ == "__main__":

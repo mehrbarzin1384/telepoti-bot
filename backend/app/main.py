@@ -1,8 +1,12 @@
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import logging
 from pathlib import Path
-from fastapi import FastAPI
+import httpx
+from aiogram.types import Update
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -21,6 +25,22 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _webhook_secret(bot_token: str) -> str:
+    return hashlib.sha256(f"telepoti-webhook:{bot_token}".encode()).hexdigest()[:32]
+
+
+async def _keepalive_loop(health_url: str, interval_seconds: int = 300) -> None:
+    """Ping the public /api/health endpoint every 5 minutes so free hosting stays awake."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                resp = await client.get(health_url)
+                logger.debug("Keepalive ping %s -> %s", health_url, resp.status_code)
+            except Exception as exc:
+                logger.debug("Keepalive ping failed: %s", exc)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -37,24 +57,49 @@ async def lifespan(app: FastAPI):
     app.state.spotify_public = spotify_public
     app.state.youtube = youtube_service
     app.state.bot_service = bot_service
+    app.state.webhook_secret = _webhook_secret(settings.telegram_bot_token) if settings.telegram_bot_token else ""
 
     polling_task: asyncio.Task | None = None
-    if bot_service.bot:
-        await bot_service.bot.delete_webhook(drop_pending_updates=False)
-        polling_task = asyncio.create_task(
-            bot_service.dp.start_polling(bot_service.bot, handle_signals=False)
+    keepalive_task: asyncio.Task | None = None
+    webapp_base = settings.webapp_url.rstrip("/")
+    if webapp_base.startswith("https://"):
+        keepalive_task = asyncio.create_task(
+            _keepalive_loop(f"{webapp_base}/api/health", interval_seconds=300)
         )
-        logger.info("Telegram bot polling started.")
+        logger.info("5-minute self-keepalive task started for %s", webapp_base)
+
+    if bot_service.bot:
+        use_webhook = webapp_base.startswith("https://")
+        if use_webhook:
+            webhook_url = f"{webapp_base}/telegram/webhook"
+            try:
+                await bot_service.bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=app.state.webhook_secret,
+                    drop_pending_updates=False,
+                )
+                logger.info("Telegram webhook registered at %s", webhook_url)
+            except Exception as exc:
+                logger.warning("Failed to set webhook (%s); falling back to polling.", exc)
+                use_webhook = False
+
+        if not use_webhook:
+            await bot_service.bot.delete_webhook(drop_pending_updates=False)
+            polling_task = asyncio.create_task(
+                bot_service.dp.start_polling(bot_service.bot, handle_signals=False)
+            )
+            logger.info("Telegram bot polling started.")
     else:
-        logger.warning("TELEGRAM_BOT_TOKEN not set; Telegram bot polling disabled.")
+        logger.warning("TELEGRAM_BOT_TOKEN not set; Telegram bot disabled.")
 
     try:
         yield
     finally:
-        if polling_task:
-            polling_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await polling_task
+        for task in (keepalive_task, polling_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         await bot_service.close()
         await spotify_client.close()
         await spotify_public.close()
@@ -75,6 +120,27 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(spotify.router)
 app.include_router(media.router)
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+) -> dict:
+    expected = getattr(request.app.state, "webhook_secret", "")
+    if not expected or not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+        x_telegram_bot_api_secret_token, expected
+    ):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret.")
+
+    bot_service: TelegramBotService = request.app.state.bot_service
+    if not bot_service.bot:
+        raise HTTPException(status_code=503, detail="Bot is not configured.")
+
+    payload = await request.json()
+    update = Update.model_validate(payload)
+    await bot_service.dp.feed_update(bot_service.bot, update)
+    return {"ok": True}
 
 
 @app.get("/api/health")

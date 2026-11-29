@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from typing import Any
@@ -37,6 +38,19 @@ def _spotify_uri_to_id(uri: str) -> str:
 
 def _clean_artist_text(raw: str) -> str:
     return re.sub(r"\s+", " ", raw.replace("\xa0", " ")).strip()
+
+
+_BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _track_id_to_gid(track_id: str) -> str:
+    num = 0
+    for ch in track_id:
+        idx = _BASE62_ALPHABET.find(ch)
+        if idx < 0:
+            return ""
+        num = num * 62 + idx
+    return format(num, "032x")
 
 
 class SpotifyPublicClient:
@@ -101,7 +115,122 @@ class SpotifyPublicClient:
             )
 
         data = self.parse_embed_html(resp.text, kind, spotify_id)
+        if kind == "playlist" and data.get("playlist"):
+            session_token = self._extract_session_token(resp.text)
+            if session_token and len(data.get("tracks") or []) >= 100:
+                extra_tracks = await self._fetch_remaining_playlist_tracks(
+                    spotify_id=spotify_id,
+                    session_token=session_token,
+                    already_loaded=data["tracks"],
+                    fallback_cover=data["playlist"].get("cover_url", ""),
+                )
+                if extra_tracks:
+                    data["tracks"].extend(extra_tracks)
+                    data["playlist"]["track_count"] = len(data["tracks"])
         return data
+
+    @staticmethod
+    def _extract_session_token(html_text: str) -> str:
+        match = NEXT_DATA_RE.search(html_text)
+        if not match:
+            return ""
+        try:
+            payload = json.loads(match.group(1))
+            return str(
+                payload.get("props", {})
+                .get("pageProps", {})
+                .get("state", {})
+                .get("settings", {})
+                .get("session", {})
+                .get("accessToken")
+                or ""
+            )
+        except Exception:
+            return ""
+
+    async def _fetch_remaining_playlist_tracks(
+        self,
+        spotify_id: str,
+        session_token: str,
+        already_loaded: list[dict[str, Any]],
+        fallback_cover: str,
+        max_extra: int = 400,
+    ) -> list[dict[str, Any]]:
+        """Fetch tracks beyond the 100-item embed cap using Spotify's spclient playlist + track metadata endpoints."""
+        headers = {"Authorization": f"Bearer {session_token}", "Accept": "application/json"}
+        existing_ids = {t["id"] for t in already_loaded}
+        extra_uris: list[str] = []
+
+        offset = len(already_loaded)
+        while len(extra_uris) < max_extra:
+            try:
+                resp = await self._http.get(
+                    f"https://spclient.wg.spotify.com/playlist/v2/playlist/{spotify_id}",
+                    params={"from": offset, "length": 100},
+                    headers=headers,
+                    timeout=12.0,
+                )
+                if resp.status_code != 200:
+                    break
+                body = resp.json()
+                contents = body.get("contents") or {}
+                items = contents.get("items") or []
+                if not items:
+                    break
+                for item in items:
+                    uri = str(item.get("uri") or "")
+                    if uri.startswith("spotify:track:"):
+                        tid = _spotify_uri_to_id(uri)
+                        if tid and tid not in existing_ids:
+                            existing_ids.add(tid)
+                            extra_uris.append(tid)
+                if not contents.get("truncated") or len(items) < 100:
+                    break
+                offset += len(items)
+            except Exception:
+                break
+
+        if not extra_uris:
+            return []
+
+        sem = asyncio.Semaphore(15)
+
+        async def fetch_meta(tid: str) -> dict[str, Any] | None:
+            gid = _track_id_to_gid(tid)
+            if not gid:
+                return None
+            async with sem:
+                try:
+                    r = await self._http.get(
+                        f"https://spclient.wg.spotify.com/metadata/4/track/{gid}",
+                        headers=headers,
+                        timeout=10.0,
+                    )
+                    if r.status_code != 200:
+                        return None
+                    meta = r.json()
+                    artists = [a.get("name", "") for a in meta.get("artist", []) if a.get("name")]
+                    album_obj = meta.get("album") or {}
+                    cover_id = ""
+                    images = (album_obj.get("cover_group") or {}).get("image") or []
+                    if images:
+                        cover_id = str(images[0].get("file_id") or "")
+                    cover_url = f"https://i.scdn.co/image/{cover_id}" if cover_id else fallback_cover
+                    return {
+                        "id": tid,
+                        "title": meta.get("name") or "Unknown Track",
+                        "artist": ", ".join(artists) or "Unknown Artist",
+                        "artists": artists or ["Unknown Artist"],
+                        "album": album_obj.get("name") or "",
+                        "cover_url": cover_url,
+                        "duration_ms": int(meta.get("duration") or 0),
+                        "spotify_url": f"https://open.spotify.com/track/{tid}",
+                    }
+                except Exception:
+                    return None
+
+        results = await asyncio.gather(*(fetch_meta(tid) for tid in extra_uris))
+        return [track for track in results if track is not None]
 
     @staticmethod
     def parse_embed_html(html_text: str, kind: str, spotify_id: str) -> dict[str, Any]:
