@@ -10,6 +10,10 @@ import httpx
 import yt_dlp
 from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, ID3NoHeaderError
 from mutagen.mp3 import MP3
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except Exception:
+    ImpersonateTarget = None  # type: ignore[assignment,misc]
 
 from app.config import Settings
 
@@ -213,6 +217,8 @@ class YouTubeAudioService:
         if not use_cookies:
             opts.pop("cookiefile", None)
             opts.pop("extractor_args", None)
+            if prefix.startswith("sc") and ImpersonateTarget is not None:
+                opts["impersonate"] = ImpersonateTarget("chrome")
         with yt_dlp.YoutubeDL(opts) as ydl:
             res = ydl.extract_info(f"{prefix}:{query}", download=False)
             return list((res or {}).get("entries") or [])
@@ -252,6 +258,8 @@ class YouTubeAudioService:
                     if not is_yt:
                         ydl_opts.pop("cookiefile", None)
                         ydl_opts.pop("extractor_args", None)
+                        if ImpersonateTarget is not None:
+                            ydl_opts["impersonate"] = ImpersonateTarget("chrome")
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(target_url, download=False)
@@ -280,21 +288,13 @@ class YouTubeAudioService:
         instances = (
             "https://api.piped.private.coffee",
             "https://pipedapi.kavin.rocks",
-            "https://pipedapi.adminforge.de",
-            "https://pipedapi.drgns.space",
-            "https://pipedapi.leptons.xyz",
-            "https://pipedapi.nosebs.ru",
-            "https://pipedapi.smnz.de",
-            "https://pipedapi.us.projectsegfau.lt",
-            "https://pipedapi.in.projectsegfau.lt",
-            "https://api-piped.mha.fi",
         )
         for base in instances:
             try:
                 search_resp = httpx.get(
                     f"{base}/search",
                     params={"q": query, "filter": "music_songs"},
-                    timeout=8.0,
+                    timeout=4.0,
                     follow_redirects=True,
                 )
                 if search_resp.status_code != 200:
@@ -488,6 +488,8 @@ class YouTubeAudioService:
                     if not is_yt:
                         ydl_opts.pop("cookiefile", None)
                         ydl_opts.pop("extractor_args", None)
+                        if ImpersonateTarget is not None:
+                            ydl_opts["impersonate"] = ImpersonateTarget("chrome")
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(target_url, download=True)
