@@ -227,6 +227,8 @@ class YouTubeAudioService:
         return str(url)
 
     def _extract_stream_sync(self, query: str, expected_duration_ms: int = 0) -> dict[str, Any]:
+        # Clean commas from multi-artist Spotify strings (e.g. "Artist1, Artist2 - Track") for cleaner search matching.
+        clean_query = re.sub(r"\s*,\s*", " ", query).strip()
         # Try YouTube (ranked top-5) first, then SoundCloud (ranked top-8, rejecting 30s Go+ previews).
         base_opts = self._base_ytdlp_opts()
         last_error: Exception | None = None
@@ -236,8 +238,8 @@ class YouTubeAudioService:
         )
         for prefix, fmt, is_yt in plans:
             try:
-                raw_entries = self._search_candidates_sync(prefix, query, 8, use_cookies=is_yt)
-                ranked = self._rank_candidates(raw_entries, query, expected_duration_ms)
+                raw_entries = self._search_candidates_sync(prefix, clean_query, 8, use_cookies=is_yt)
+                ranked = self._rank_candidates(raw_entries, clean_query, expected_duration_ms)
                 for cand in ranked[:3]:
                     target_url = self._candidate_target_url(cand, prefix)
                     if not target_url:
@@ -264,7 +266,69 @@ class YouTubeAudioService:
                             break
             except Exception as exc:
                 last_error = exc
+
+        piped_info = self._try_piped_stream_sync(clean_query, expected_duration_ms)
+        if piped_info:
+            return piped_info
+
         raise RuntimeError(f"No playable audio stream found for: {query} ({last_error})")
+
+    def _try_piped_stream_sync(
+        self, query: str, expected_duration_ms: int = 0
+    ) -> dict[str, Any] | None:
+        """Fallback to public Piped API instances if both YouTube and SoundCloud block the cloud IP."""
+        instances = (
+            "https://api.piped.private.coffee",
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+        )
+        for base in instances:
+            try:
+                search_resp = httpx.get(
+                    f"{base}/search",
+                    params={"q": query, "filter": "music_songs"},
+                    timeout=8.0,
+                    follow_redirects=True,
+                )
+                if search_resp.status_code != 200:
+                    continue
+                items = search_resp.json().get("items") or []
+                mapped = [
+                    {
+                        "id": str(it.get("url") or "").split("v=")[-1],
+                        "title": it.get("title") or "",
+                        "uploader": it.get("uploaderName") or "",
+                        "duration": float(it.get("duration") or 0),
+                        "url": it.get("url") or "",
+                    }
+                    for it in items
+                    if it.get("url")
+                ]
+                ranked = self._rank_candidates(mapped, query, expected_duration_ms)
+                for cand in ranked[:3]:
+                    vid = cand.get("id")
+                    if not vid:
+                        continue
+                    s_resp = httpx.get(f"{base}/streams/{vid}", timeout=8.0, follow_redirects=True)
+                    if s_resp.status_code != 200:
+                        continue
+                    s_data = s_resp.json()
+                    audio_streams = s_data.get("audioStreams") or []
+                    # Prefer m4a/mp4a progressive audio, then highest bitrate.
+                    m4a = [a for a in audio_streams if "mp4" in str(a.get("mimeType") or "") and a.get("url")]
+                    chosen = sorted(m4a or [a for a in audio_streams if a.get("url")], key=lambda x: int(x.get("bitrate") or 0), reverse=True)
+                    if chosen:
+                        return {
+                            "url": chosen[0]["url"],
+                            "title": s_data.get("title") or cand.get("title") or query,
+                            "duration": int(s_data.get("duration") or cand.get("duration") or 0),
+                            "ext": "m4a" if "mp4" in str(chosen[0].get("mimeType") or "") else "webm",
+                            "protocol": "https",
+                            "http_headers": {},
+                        }
+            except Exception:
+                continue
+        return None
 
     async def search_tracks(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         """Search YouTube via yt-dlp flat extraction and return normalized track objects."""
